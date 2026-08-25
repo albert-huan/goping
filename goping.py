@@ -272,7 +272,8 @@ class GoPingApp(ttk.Frame):
         w = min(int(980 * DPI_SCALE), max_w)
         h = min(int(880 * DPI_SCALE), max_h)
         self.master.geometry(f"{w}x{h}")
-        self.master.minsize(min(int(780 * DPI_SCALE), max_w), min(int(560 * DPI_SCALE), max_h))
+        # 允许缩到较小尺寸，内部组件已做自适应（填充/均分），避免内容被裁切
+        self.master.minsize(min(int(560 * DPI_SCALE), max_w), min(int(420 * DPI_SCALE), max_h))
         self.master.configure(bg=COLOR_BG)
         self._set_icon()
         self._setup_style()
@@ -281,6 +282,7 @@ class GoPingApp(ttk.Frame):
         self.running = False
         self.current_worker_id: int | None = None  # 当前会话的 worker id（用于丢弃过期回调）
         self._after_ids: list = []  # 记录的 after 回调 id（关闭时统一取消）
+        self._destroyed = False
 
         # 统计
         self.sent = 0
@@ -291,6 +293,8 @@ class GoPingApp(ttk.Frame):
         self.max_ms: float | None = None
         self.test_started_at: float | None = None
         self.test_ended_at: float | None = None
+        self.test_started_wall: datetime | None = None  # 真实墙钟时间，用于日志
+        self.test_ended_wall: datetime | None = None
 
         # 图表/日志历史
         self.history = deque(maxlen=MAX_GRAPH_POINTS)
@@ -426,6 +430,8 @@ class GoPingApp(ttk.Frame):
     def _build_menu(self):
         menubar = tk.Menu(self.master)
         file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="导出日志", command=self._export_log)
+        file_menu.add_separator()
         file_menu.add_command(label="退出", command=self._close)
         menubar.add_cascade(label="文件", menu=file_menu)
 
@@ -493,7 +499,9 @@ class GoPingApp(ttk.Frame):
     def _build_control_bar(self, parent):
         card = ttk.Frame(parent, style="Card.TFrame")
         card.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
-        card.columnconfigure(0, weight=1)
+        # 所有列均分宽度，便于窗口变窄时输入控件同步收缩
+        for c in range(6):
+            card.columnconfigure(c, weight=1)
 
         def add_field(column, label, var, low, high, width):
             ttk.Label(card, text=label, style="Card.TLabel").grid(
@@ -506,20 +514,20 @@ class GoPingApp(ttk.Frame):
             row=0, column=0, sticky="w", padx=(14, 0), pady=(10, 2))
         self.host_history = [DEFAULT_HOST]
         self.host_var = tk.StringVar(value=DEFAULT_HOST)
-        self.host_combo = ttk.Combobox(card, textvariable=self.host_var, width=18, values=self.host_history)
+        self.host_combo = ttk.Combobox(card, textvariable=self.host_var, width=12, values=self.host_history)
         self.host_combo.grid(row=1, column=0, sticky="ew", padx=(14, 8), pady=(0, 10))
 
         self.size_var = tk.StringVar(value=str(DEFAULT_SIZE))
-        self.size_spin = add_field(1, "包大小", self.size_var, 1, 65500, 7)
+        self.size_spin = add_field(1, "包大小", self.size_var, 1, 65500, 6)
 
         self.interval_var = tk.StringVar(value=str(DEFAULT_INTERVAL))
-        self.interval_spin = add_field(2, "间隔(ms)", self.interval_var, 10, 60000, 7)
+        self.interval_spin = add_field(2, "间隔(ms)", self.interval_var, 10, 60000, 6)
 
         self.timeout_var = tk.StringVar(value=str(DEFAULT_TIMEOUT))
-        self.timeout_spin = add_field(3, "超时(ms)", self.timeout_var, 100, 60000, 7)
+        self.timeout_spin = add_field(3, "超时(ms)", self.timeout_var, 100, 60000, 6)
 
         self.count_var = tk.StringVar(value=str(DEFAULT_COUNT))
-        self.count_spin = add_field(4, "次数(0=持续)", self.count_var, 0, 99999, 7)
+        self.count_spin = add_field(4, "次数(0=持续)", self.count_var, 0, 99999, 6)
 
         self.ping_button = ttk.Button(
             card, text="开始 Ping", style="Success.TButton", command=self._toggle_ping)
@@ -530,13 +538,14 @@ class GoPingApp(ttk.Frame):
             parent, orient=tk.HORIZONTAL, sashrelief=tk.FLAT, sashwidth=8, bg=COLOR_BG)
         middle_pane.grid(row=1, column=0, sticky="nsew", padx=14, pady=6)
 
-        # 统计面板
+        # 统计面板（两列）
         stats_frame = ttk.LabelFrame(middle_pane, text="统计信息", style="Card.TLabelframe")
-        self.stats_text = tk.Text(
-            stats_frame,
+        stats_cols = tk.Frame(stats_frame, bg=COLOR_CARD)
+        stats_cols.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
+
+        stats_text_common = dict(
             wrap=tk.WORD,
             height=10,
-            width=38,
             state=tk.DISABLED,
             bg=COLOR_CARD,
             fg=COLOR_TEXT,
@@ -549,11 +558,16 @@ class GoPingApp(ttk.Frame):
             pady=10,
             font=(FONT_FAMILY, 10),
         )
-        self.stats_text.pack(fill=tk.BOTH, expand=True, padx=10, pady=8)
-        middle_pane.add(stats_frame, minsize=250)
+        self.stats_text_left = tk.Text(stats_cols, width=1, **stats_text_common)
+        self.stats_text_right = tk.Text(stats_cols, width=1, **stats_text_common)
+        self.stats_text_left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.stats_text_right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0))
+        middle_pane.add(stats_frame, minsize=120, width=550)
 
         # 日志面板
         log_frame = ttk.LabelFrame(middle_pane, text="Ping 日志", style="Card.TLabelframe")
+        log_frame.rowconfigure(0, weight=1)
+        log_frame.columnconfigure(0, weight=1)  # 文本区自适应
         self.log_text = tk.Text(
             log_frame,
             wrap=tk.WORD,
@@ -573,11 +587,12 @@ class GoPingApp(ttk.Frame):
         # 日志标签样式只需配置一次
         self.log_text.tag_config("normal", foreground=COLOR_TEXT, font=(FONT_MONO, 9))
         self.log_text.tag_config("timeout", foreground=COLOR_DANGER, font=(FONT_MONO, 9))
-        log_scroll = ttk.Scrollbar(log_frame, style="Vertical.TScrollbar", command=self.log_text.yview)
+        log_scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
         self.log_text.config(yscrollcommand=log_scroll.set)
-        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(10, 0), pady=8)
-        log_scroll.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 6), pady=8)
-        middle_pane.add(log_frame, minsize=320)
+        self.log_text.grid(row=0, column=0, sticky="nsew", padx=(10, 0), pady=8)
+        # 滚动条固定靠右，始终可见
+        log_scroll.grid(row=0, column=1, sticky="ns", padx=(0, 6), pady=8)
+        middle_pane.add(log_frame, minsize=200, width=300)
 
     def _build_graph(self, parent):
         graph_frame = ttk.LabelFrame(parent, text="响应时间图", style="Card.TLabelframe")
@@ -638,6 +653,8 @@ class GoPingApp(ttk.Frame):
             padx=int(10 * DPI_SCALE),
             pady=(int(4 * DPI_SCALE), int(4 * DPI_SCALE)),
         )
+        # 窗口大小变化时重绘图表，使图表自适应新的画布尺寸
+        self.canvas.get_tk_widget().bind("<Configure>", self._on_canvas_resize)
 
     def _apply_axes_style(self):
         self.ax.set_facecolor(COLOR_CHART_BG)
@@ -723,6 +740,8 @@ class GoPingApp(ttk.Frame):
         self.max_ms = None
         self.test_started_at = time.monotonic()
         self.test_ended_at = None
+        self.test_started_wall = datetime.now()  # 真实开始时间
+        self.test_ended_wall = None
         self.history.clear()
         self.log_lines.clear()
         self.graph_start = 0
@@ -742,6 +761,7 @@ class GoPingApp(ttk.Frame):
     def _stop_ping(self, finished: bool = False):
         if self.test_started_at is not None and self.test_ended_at is None:
             self.test_ended_at = time.monotonic()
+            self.test_ended_wall = datetime.now()  # 真实结束时间
         self.running = False
         if self.worker:
             self.worker.stop()
@@ -847,29 +867,50 @@ class GoPingApp(ttk.Frame):
     def _update_stats_text(self):
         host = self.host_var.get().strip()
         loss_pct = (self.lost / self.sent * 100) if self.sent else 0.0
+        start_str = self.test_started_wall.strftime("%Y-%m-%d %H:%M:%S") if self.test_started_wall else "-"
+        end_str = self.test_ended_wall.strftime("%Y-%m-%d %H:%M:%S") if self.test_ended_wall else "-"
 
-        self.stats_text.config(state=tk.NORMAL)
-        self.stats_text.delete("1.0", tk.END)
-        self.stats_text.tag_config("label", foreground=COLOR_MUTED, font=(FONT_FAMILY, int(10 * DPI_SCALE)))
-        self.stats_text.tag_config("value", foreground=COLOR_TEXT, font=(FONT_FAMILY, int(10 * DPI_SCALE), "bold"))
-        self.stats_text.tag_config("bad", foreground=COLOR_DANGER, font=(FONT_FAMILY, int(10 * DPI_SCALE), "bold"))
-        self.stats_text.tag_config("good", foreground=COLOR_OK, font=(FONT_FAMILY, int(10 * DPI_SCALE), "bold"))
+        for txt in (self.stats_text_left, self.stats_text_right):
+            txt.config(state=tk.NORMAL)
+            txt.delete("1.0", tk.END)
+            txt.tag_config("label", foreground=COLOR_MUTED, font=(FONT_FAMILY, int(10 * DPI_SCALE)))
+            txt.tag_config("value", foreground=COLOR_TEXT, font=(FONT_FAMILY, int(10 * DPI_SCALE), "bold"))
+            txt.tag_config("bad", foreground=COLOR_DANGER, font=(FONT_FAMILY, int(10 * DPI_SCALE), "bold"))
+            txt.tag_config("good", foreground=COLOR_OK, font=(FONT_FAMILY, int(10 * DPI_SCALE), "bold"))
 
-        rows = [
-            ("目标主机", host, "value"),
-            ("总测试时间", self._fmt_duration(), "value"),
-            ("发送包数", str(self.sent), "value"),
-            ("接收包数", str(self.received), "value"),
-            ("丢失包数", f"{self.lost} ({loss_pct:.2f}%)",
-             "bad" if (self.sent and loss_pct > 0) else "good"),
-            ("最小响应", f"{self._fmt_ms(self.min_ms)} ms", "value"),
-            ("平均响应", f"{self._fmt_ms(self.avg_ms)} ms", "value"),
-            ("最大响应", f"{self._fmt_ms(self.max_ms)} ms", "value"),
+        # 第一列：目标主机、测试开始时间、测试结束时间、总测试时间
+        # 元组第四项为 True 表示值另起一行显示（label 与 value 分两行）
+        left_rows = [
+            ("目标主机", host, "value", False),
+            ("测试开始时间", start_str, "value", True),
+            ("测试结束时间", end_str, "value", True),
+            ("总测试时间", self._fmt_duration(), "value", False),
         ]
-        for label, value, tag in rows:
-            self.stats_text.insert(tk.END, f"{label}:  ", "label")
-            self.stats_text.insert(tk.END, value + "\n", tag)
-        self.stats_text.config(state=tk.DISABLED)
+        # 第二列：发送包数(第一行)、接收包数、丢失包数、最小/平均/最大响应
+        right_rows = [
+            ("发送包数", str(self.sent), "value", False),
+            ("接收包数", str(self.received), "value", False),
+            ("丢失包数", f"{self.lost} ({loss_pct:.2f}%)",
+             "bad" if (self.sent and loss_pct > 0) else "good", False),
+            ("最小响应", f"{self._fmt_ms(self.min_ms)} ms", "value", False),
+            ("平均响应", f"{self._fmt_ms(self.avg_ms)} ms", "value", False),
+            ("最大响应", f"{self._fmt_ms(self.max_ms)} ms", "value", False),
+        ]
+        for label, value, tag, wrap in left_rows:
+            self.stats_text_left.insert(tk.END, f"{label}:", "label")
+            if wrap:
+                self.stats_text_left.insert(tk.END, "\n" + value + "\n", tag)
+            else:
+                self.stats_text_left.insert(tk.END, "  " + value + "\n", tag)
+        for label, value, tag, wrap in right_rows:
+            self.stats_text_right.insert(tk.END, f"{label}:", "label")
+            if wrap:
+                self.stats_text_right.insert(tk.END, "\n" + value + "\n", tag)
+            else:
+                self.stats_text_right.insert(tk.END, "  " + value + "\n", tag)
+
+        self.stats_text_left.config(state=tk.DISABLED)
+        self.stats_text_right.config(state=tk.DISABLED)
 
     @staticmethod
     def _fmt_ms(value: float | None) -> str:
@@ -978,6 +1019,57 @@ class GoPingApp(ttk.Frame):
         self._update_graph_scrollbar(max_start)
         self.canvas.draw_idle()
 
+    def _on_canvas_resize(self, _event=None):
+        """窗口缩放时重绘图表以贴合新画布尺寸（窗口销毁后不再重绘）。"""
+        if self._destroyed:
+            return
+        self.canvas.draw_idle()
+
+    def _export_log(self):
+        """将本次测试结果导出为带日期时间的 log 文件。"""
+        # 导出文件默认以“当前时间”命名（即使尚未开始测试也可导出当前日志）。
+        now = datetime.now()
+        ts = now.strftime("%Y%m%d_%H%M%S")
+        default_name = f"goping_log_{ts}.log"
+        path = os.path.join(APP_DIR, default_name)
+
+        host = self.host_var.get().strip()
+        loss_pct = (self.lost / self.sent * 100) if self.sent else 0.0
+        start_str = self.test_started_wall.strftime("%Y-%m-%d %H:%M:%S") if self.test_started_wall else "未开始"
+        end_str = self.test_ended_wall.strftime("%Y-%m-%d %H:%M:%S") if self.test_ended_wall else "尚未结束"
+
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("=" * 60 + "\n")
+                f.write("GoPing 测试日志\n")
+                f.write("导出时间: %s\n" % now.strftime("%Y-%m-%d %H:%M:%S"))
+                f.write("测试开始时间: %s\n" % start_str)
+                f.write("测试结束时间: %s\n" % end_str)
+                f.write("-" * 60 + "\n")
+                f.write("目标主机: %s\n" % host)
+                f.write("包大小: %s 字节\n" % self.size_var.get())
+                f.write("间隔: %s ms\n" % self.interval_var.get())
+                f.write("超时: %s ms\n" % self.timeout_var.get())
+                f.write("次数(0=持续): %s\n" % self.count_var.get())
+                f.write("-" * 60 + "\n")
+                f.write("发送包数: %d\n" % self.sent)
+                f.write("接收包数: %d\n" % self.received)
+                f.write("丢失包数: %d (%.2f%%)\n" % (self.lost, loss_pct))
+                f.write("最小响应: %s ms\n" % self._fmt_ms(self.min_ms))
+                f.write("平均响应: %s ms\n" % self._fmt_ms(self.avg_ms))
+                f.write("最大响应: %s ms\n" % self._fmt_ms(self.max_ms))
+                f.write("=" * 60 + "\n")
+                f.write("Ping 日志明细:\n")
+                if self.log_lines:
+                    f.write("\n".join(self.log_lines) + "\n")
+                else:
+                    f.write("(无日志)\n")
+        except Exception as exc:
+            messagebox.showerror("导出失败", f"无法写入日志文件:\n{path}\n\n{exc}")
+            return
+
+        messagebox.showinfo("导出成功", f"日志已导出到:\n{path}")
+
     def _show_about(self):
         messagebox.showinfo(
             "关于",
@@ -1016,6 +1108,7 @@ class GoPingApp(ttk.Frame):
                 pass
         self._after_ids.clear()
         self._stop_ping()
+        self._destroyed = True
         super().destroy()
 
     def _close(self):
